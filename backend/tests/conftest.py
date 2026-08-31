@@ -153,3 +153,53 @@ async def db_conn(stack):
         yield conn
     finally:
         await conn.close()
+
+
+# --- In-process app under test -----------------------------------------------
+# The docker-compose backend mounts ./backend from the MAIN checkout, so a
+# container can never see a worktree's code. Backend lanes therefore exercise
+# their own source in-process over ASGI, while still using the stack's real
+# Postgres and Redis on their host ports. Application code comes from the
+# worktree; only the data stores are shared.
+#
+# The env vars must be set before app.config.Settings is constructed, hence the
+# assignment at import time rather than inside a fixture.
+os.environ.setdefault("DATABASE_URL", DB_DSN)
+os.environ.setdefault("REDIS_URL", REDIS_URL)
+os.environ.setdefault("SECRET_KEY", "debug_challenge_secret")
+
+
+@pytest.fixture(scope="session")
+def app(stack):
+    """The FastAPI app from *this worktree*, not from the running container."""
+    from app.main import app as fastapi_app
+
+    return fastapi_app
+
+
+@pytest.fixture
+async def asgi(app):
+    """Unauthenticated in-process client."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver", timeout=30.0) as c:
+        yield c
+
+
+@pytest.fixture
+async def asgi_a(app, token_a):
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver",
+        headers={"Authorization": f"Bearer {token_a}"}, timeout=30.0,
+    ) as c:
+        yield c
+
+
+@pytest.fixture
+async def asgi_b(app, token_b):
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver",
+        headers={"Authorization": f"Bearer {token_b}"}, timeout=30.0,
+    ) as c:
+        yield c
