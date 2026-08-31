@@ -656,6 +656,60 @@ current count and ratchet it down — since turning the check on cold would bloc
 
 ---
 
+## 15. The session token is wiped on reload — storage migration preserves Supabase keys **[verified in runtime]**
+
+**Files:** `frontend/src/utils/localStorageManager.ts:237-265`, `:42-56`, `:62-70`
+
+Log in, reload the page, and the session token is gone from `localStorage`:
+
+```
+after login  : base360-auth-token, auth_cache_permissions_user-sunset_tenant-a, storage_health, user-sunset::session_metadata
+after reload : (base360-auth-token absent)
+```
+
+The rendered page can still survive that load on an in-memory session, so it looks fine — but the
+*next* reload has nothing to restore and `ProtectedRoute` redirects to `/login`. This is the
+intermittent "logged out on refresh" behaviour.
+
+Two defects compound, 28 ms into the page load:
+
+```
+[LOG] LocalStorage version mismatch. Current: 2.0.0, Stored: null
+[LOG] Migrating localStorage from version null to 2.0.0
+[LOG] Cleared localStorage except essential keys {preservedKeys: Array(0)}
+```
+
+**(a) The preserve list is Supabase-era.** `clearAllExceptEssentials()` calls `localStorage.clear()`
+and restores only keys it considers essential:
+
+```js
+if (key && (key.includes('supabase') || key.includes('sb-'))) { ... }
+```
+
+This application does not write any key containing `supabase` or `sb-`. Its session lives under
+**`base360-auth-token`** (`localAuthClient`'s storage key). So the "preserve essentials" step
+preserves nothing — `preservedKeys: Array(0)` — and the wipe takes the session with it. Same
+migration residue as §8, in a different file: code still guarding names from a dependency the app
+no longer uses.
+
+**(b) Something on the login path clears `app_storage_version`.** The version key is present before
+sign-in and absent after it, which is what makes the migration in (a) re-run on the very next load.
+`AuthContext.new.tsx:279` and `:314` both call `localStorage.clear()`, but those are logout paths;
+the login-path culprit was not isolated. Note that (a) fires on any first-ever visit regardless, so
+fixing (b) alone would not close this.
+
+**Impact:** sessions do not survive a refresh. A previous fix to `localAuthClient.getSession()`
+(which was separately destroying tokens when a validation request failed for any reason, not just a
+401/403) was necessary but not sufficient — this second, earlier wipe still runs.
+
+**Fix:** make the preserve list name the keys this application actually writes — at minimum
+`localAuthClient`'s storage key — and drive it from that client rather than a hardcoded string
+match, so the two cannot drift apart again. Then find and fix whatever clears `app_storage_version`
+on login. A migration whose "essential keys" list cannot see the session token is worse than no
+migration at all.
+
+---
+
 ## Minor issues
 
 | Location | Issue |
