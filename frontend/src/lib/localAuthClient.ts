@@ -147,23 +147,34 @@ class LocalAuthClient {
   async getSession(): Promise<{ data: { session: AuthSession | null } }> {
     // Check if current session is still valid
     if (this.session?.access_token) {
+      const knownSession = this.session;
       try {
         // Verify token is still valid by calling a protected endpoint
         const response = await fetch(`${this.getApiUrl()}/api/v1/auth/me`, {
           headers: {
-            'Authorization': `Bearer ${this.session.access_token}`,
+            'Authorization': `Bearer ${knownSession.access_token}`,
           },
         });
 
         if (response.ok) {
           return { data: { session: this.session } };
-        } else {
-          // Session invalid, clear it
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          // The server has explicitly rejected this token - it is safe (and
+          // correct) to clear it.
           this.saveSession(null);
+        } else {
+          // Some other failure (5xx, rate limiting, etc.) tells us nothing
+          // about whether the token is actually invalid. Do not destroy a
+          // token the server hasn't rejected - just report no *validated*
+          // session for this call.
+          console.warn(`[LocalAuth] Session validation returned ${response.status}; keeping stored session`);
         }
       } catch (error) {
-        console.warn('[LocalAuth] Session validation failed:', error);
-        this.saveSession(null);
+        // A network error means we could not reach the server at all - the
+        // token was never rejected, so it must not be deleted here.
+        console.warn('[LocalAuth] Session validation failed (network error); keeping stored session:', error);
       }
     }
 
