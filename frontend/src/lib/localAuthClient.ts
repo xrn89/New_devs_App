@@ -29,13 +29,26 @@ interface SignInCredentials {
   password: string;
 }
 
+// Single source of truth for the localStorage key this client persists the
+// session under. Exported so other modules (e.g. the storage migration in
+// localStorageManager.ts) can name it directly instead of hardcoding a copy
+// that can silently drift out of sync - that drift was the cause of a
+// session-wiping bug (FINDINGS.md §15).
+export const LOCAL_AUTH_STORAGE_KEY = 'base360-auth-token';
+
 class LocalAuthClient {
   private subscribers: ((event: string, session: AuthSession | null) => void)[] = [];
   private session: AuthSession | null = null;
-  private storageKey = 'base360-auth-token';
+  private storageKey = LOCAL_AUTH_STORAGE_KEY;
 
   constructor() {
     this.loadSession();
+  }
+
+  /** Public accessor for the storage key, for callers that prefer not to
+   * import the module-level constant directly. */
+  getStorageKey(): string {
+    return this.storageKey;
   }
 
   private getApiUrl(): string {
