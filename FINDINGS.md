@@ -5,8 +5,8 @@ revenue, finance team "few cents off"). All three map to concrete defects in the
 
 `dashboard.py` → `services/cache.py` → `services/reservations.py` → Postgres.
 
-Findings §1–§6 are backend; §7–§9 and §11 are frontend defects visible in the browser console on
-every page load, and §10 spans both layers. Everything below marked **[verified in runtime]** was reproduced against the running
+Findings §1–§6 are backend; §7–§9, §11 and §12 are frontend defects visible in the browser console
+on every page load; §10 and §13 span both layers. Everything below marked **[verified in runtime]** was reproduced against the running
 `docker-compose` stack — see [Runtime verification](#runtime-verification) for the method.
 
 ---
@@ -289,7 +289,7 @@ tenant is only recovered later by a fallback API round-trip:
 ```
 
 Because tenant is empty during that window, the frontend's own request cache disables itself for
-every call:
+every call (and never re-enables it afterwards — see §12):
 
 ```
 [API SECURITY] No valid tenant ID - bypassing cache for /api/v1/auth/me
@@ -297,7 +297,7 @@ every call:
 [API SECURITY] No valid tenant ID - bypassing cache for /api/v1/company-settings
 ```
 
-**Impact:** a spurious error banner on every successful login, no client-side caching, and tenant
+**Impact:** a spurious error banner on every successful login, no client-side caching (§12), and tenant
 identity established late and by a weaker path than intended.
 
 **Fix:** destructure the actual contract — `const { session, error } = await supabase.auth.signInWithPassword(...)`
@@ -481,6 +481,108 @@ returning HTML with a `200`.
 
 ---
 
+## 12. Frontend request cache is permanently disabled — tenant id read from the wrong claim **[verified in runtime]**
+
+**Files:** `frontend/src/lib/secureApi.ts:189`, `:245-249`, `:220`, `backend/app/api/v1/login.py:50`
+
+`[API SECURITY] No valid tenant ID - bypassing cache for ...` fires on **every** request, in both
+client sessions, long after the tenant has been resolved:
+
+```
+[  474722ms] [AppContext] ✅ Tenant resolution completed: {final_tenant_id: tenant-a, ...}
+[  506576ms] [WARNING] [API SECURITY] No valid tenant ID - bypassing cache for /api/v1/dashboard/summary?property_id=prop-004
+[  511446ms] [WARNING] [API SECURITY] No valid tenant ID - bypassing cache for /api/v1/dashboard/summary?property_id=prop-005
+```
+
+So this is not the transient empty-tenant window of §7 — `SecureAPI` never resolves a tenant at
+all, and the `CACHE_TTL` request cache and the pending-request deduplication (`secureApi.ts:56-58`)
+are dead code. Three independent reasons, all in the same JWT-parsing path:
+
+```js
+// secureApi.ts:189
+extractedTenantId = payload.user_metadata?.tenant_id || payload.tenant_id;
+```
+
+The token puts the tenant in **`app_metadata`**, which is neither of those:
+
+```json
+{"id": "user-sunset", "email": "sunset@propertyflow.com",
+ "app_metadata": {"role": "user", "tenant_id": "tenant-a"},
+ "user_metadata": {"name": "Sunset Properties Manager"},
+ "aud": "authenticated", "exp": 1788265946}
+```
+
+Even when read from the right place it would be rejected — `isValidTenantId` demands a UUID
+(`secureApi.ts:245-249`) while the real ids are `tenant-a` / `tenant-b`. And
+`getUserSessionKey()` (`secureApi.ts:220`) reads `payload.sub`, which this token does not have
+either; it uses `id`.
+
+**Impact:** every screen re-fetches on every render — the dashboard issues two identical
+`/api/v1/auth/me` calls back to back on each login, visible in the network log. A cache that
+announces itself as a security control while never engaging is also a trap: the next person to fix
+the tenant claim silently switches on a cache that has never been exercised.
+
+**Fix:** read `payload.app_metadata?.tenant_id` (keeping the other two as fallbacks), drop the UUID
+constraint in `isValidTenantId` for a non-empty opaque string, and use `payload.id ?? payload.sub`
+in `getUserSessionKey()`. Then verify a `[API CACHE HIT]` line actually appears — it never does
+today.
+
+---
+
+## 13. Logout is client-side only — the token stays valid **[verified in runtime]**
+
+**Files:** `backend/app/api/v1/login.py:195-199`, `frontend/src/utils/sessionRecovery.ts` (via §8)
+
+`POST /api/v1/auth/logout` returns success without doing anything:
+
+```python
+@router.post("/logout")
+async def logout():
+    """Logout endpoint"""
+    # For JWT-based auth, logout is handled client-side by removing token
+    return {"message": "Logged out successfully"}
+```
+
+A token captured before logout keeps working afterwards, for the full 24 hours of its `exp`
+(`login.py:54`):
+
+```
+me before logout: 200
+logout:           200
+me after logout:  200
+summary after logout: {"property_id":"prop-002","total_revenue":4975.5,"reservations_count":4}
+```
+
+The backend also caches authentication per token in-process (`app/core/auth.py:19-20`,
+`AUTH: Using cached authentication for token ...`), and the `invalidate_user_cache()` helper that
+exists for exactly this (`auth.py:30`) is never called on the logout path.
+
+Logout additionally trips the §8 defect a third time, on `signOut`:
+
+```
+[Sidebar] Logout clicked
+[AuthContext] Storage cleared
+[ERROR] [SessionRecovery] Failed to clear stored session: TypeError: Cannot read properties of
+        undefined (reading 'split')   at e.clearStoredSession ... at signOut
+```
+
+**What does work:** the UI logout is otherwise clean — `SIGNED_OUT` propagates, `ProtectedRoute`
+redirects to `/login`, and `localStorage` is left holding only `storage_health` and
+`sidebarCollapsed` (no session, no tenant, no token). The failure is confined to the server side
+and to that one dead recovery helper.
+
+**Impact:** a leaked or shared token cannot be revoked, and "log out" on a shared machine does not
+end the session anywhere but in that browser. Combined with §10, a token that outlives its logout
+can still read any tenant's revenue.
+
+**Fix:** back logout with real invalidation — the session tables already exist
+(`/api/v1/auth/sessions`, `persistent_auth.py:260` deactivates all sessions for a user), so have
+the endpoint deactivate the caller's session and call `invalidate_user_cache(user_id)`; reject
+tokens whose session is gone. Shorten the 24-hour lifetime and add a refresh token if sessions are
+meant to be long. The `clearStoredSession` throw disappears with §8.
+
+---
+
 ## Minor issues
 
 | Location | Issue |
@@ -539,7 +641,7 @@ through all five properties in the selector and opening the profile page:
 | Console error | `Login error: TypeError: ... (reading 'session')` | §7 — identical to Client A |
 | Console error | `[SessionRecovery] Recovery error: TypeError: ... (reading 'split')` | §8 — identical |
 | Console error | `Error loading profile: SyntaxError: Unexpected token '<'` | §11 — **new** |
-| Console warning ×5 | `[API SECURITY] No valid tenant ID - bypassing cache for ...` | §7 |
+| Console warning ×5 | `[API SECURITY] No valid tenant ID - bypassing cache for ...` | §7, §12 |
 | Console warning | `[AppLoadingGate] Loading timeout after 5s, forcing display` | §9 |
 | Console log | `[SessionRecovery] Recovery timeout after 10s` | §8 |
 | Console warning ×2 | `[LocalStorageManager] DEPRECATED: getStorageInfo()` | Minor |
@@ -557,6 +659,29 @@ happens to own the properties it is offered, §11 because nobody had opened the 
 
 ---
 
+### Third pass — Client A again, full clickthrough and logout
+
+A third session, signed in as **Client A** after logging Client B out through the UI, selecting
+every property and opening the profile page:
+
+| Signal | Observation | Finding |
+|---|---|---|
+| Console errors | Exactly the same three as Client B — §7 login, §8 recovery, §11 profile | §7, §8, §11 |
+| API, prop-004 | `1776.5` / 4 — tenant-b's real total, served to tenant-a | §10, symmetric |
+| API, prop-005 | `3256.0` / 3 — tenant-b's real total, served to tenant-a | §10, symmetric |
+| Console warning | `No valid tenant ID - bypassing cache` still firing 30s **after** `Tenant resolution completed: tenant-a` | §12 — **new** |
+| Logout console | `[SessionRecovery] Failed to clear stored session: TypeError: ... (reading 'split')` at `signOut` | §13, §8 |
+| Logout storage | `localStorage` left with only `storage_health`, `sidebarCollapsed`; redirect to `/login` correct | — clean |
+| Logout API | `me after logout: 200` with the pre-logout token; `dashboard/summary` still served | §13 — **new** |
+
+The leak in §10 is symmetric: Client A reads Ocean's two properties exactly as Client B read
+Sunset's three. No property in the seed data is protected from either client.
+
+Nothing else new surfaced — the property clickthrough and the profile page produce the same
+console output for both accounts, which is expected: every remaining defect is tenant-independent.
+
+---
+
 ## Suggested fix order
 
 1. **§5 database pool** — nothing else about the numbers can be validated while the API is serving
@@ -567,11 +692,15 @@ happens to own the properties it is offered, §11 because nobody had opened the 
 4. **§2 Decimal** — correctness of every figure on the page.
 5. **§3 timezone** — latent today; becomes live with §6.
 6. **§6 monthly stub** — depends on §3 being right first.
-7. **§7 login contract** — fixes the spurious error banner, the empty tenant window, the disabled
-   frontend cache and (via §9) the 5-second cold load in one change.
+7. **§7 login contract** — fixes the spurious error banner, the empty tenant window and (via §9)
+   the 5-second cold load in one change. It does *not* restore the request cache; that is §12.
 8. **§8 session recovery** — delete the dead Supabase path.
 9. **§10 property ownership** — backend check first (`404` for an unowned `property_id`), then the
    tenant-scoped property list that replaces the hardcoded selector. Worth pulling forward next to
    §1 if privacy is the priority; it is the deterministic half of the leak.
 10. **§11 API base URL** — one-line fallback restores the profile page and every other
     `getApiBase()` caller; harden the nginx fallback in the same pass.
+11. **§13 logout** — invalidate the session server-side and call `invalidate_user_cache()`; the
+    session tables needed for it already exist.
+12. **§12 request cache** — lowest urgency (it costs performance, not correctness), and worth doing
+    last so the cache is switched on only once §1 and §10 make cached tenant data safe.
