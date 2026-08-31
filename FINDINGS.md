@@ -5,8 +5,8 @@ revenue, finance team "few cents off"). All three map to concrete defects in the
 
 `dashboard.py` → `services/cache.py` → `services/reservations.py` → Postgres.
 
-Findings §1–§6 are backend; §7–§9 are frontend defects visible in the browser console on every
-page load. Everything below marked **[verified in runtime]** was reproduced against the running
+Findings §1–§6 are backend; §7–§9 and §11 are frontend defects visible in the browser console on
+every page load, and §10 spans both layers. Everything below marked **[verified in runtime]** was reproduced against the running
 `docker-compose` stack — see [Runtime verification](#runtime-verification) for the method.
 
 ---
@@ -359,6 +359,128 @@ error signal, not a warning to be forced past.
 
 ---
 
+## 10. Any tenant can read any property — hardcoded selector, no ownership check **[verified in runtime]**
+
+**Files:** `frontend/src/components/Dashboard.tsx:4-10`, `backend/app/api/v1/dashboard.py:8-16`
+
+The property dropdown is a module-level constant, identical for every tenant:
+
+```js
+const PROPERTIES = [
+  { id: 'prop-001', name: 'Beach House Alpha' },        // tenant-a
+  { id: 'prop-002', name: 'City Apartment Downtown' },  // tenant-a
+  { id: 'prop-003', name: 'Country Villa Estate' },     // tenant-a
+  { id: 'prop-004', name: 'Lakeside Cottage' },         // tenant-b
+  { id: 'prop-005', name: 'Urban Loft Modern' }         // tenant-b
+];
+```
+
+Every name in that list is the **tenant-a** name from `database/seed.sql:8-13`. Ocean Rentals
+(`tenant-b`) owns `prop-001` too, but theirs is called *Mountain Lodge Beta*; the dashboard labels
+it *Beach House Alpha* — Sunset's name for their own `prop-001`. Ocean is also offered
+`prop-002` and `prop-003`, which exist **only** for `tenant-a`, and no backend layer rejects the
+request: `get_dashboard_summary` takes `property_id` straight from the query string and never
+checks that the property belongs to `tenant_id`.
+
+Signed in as **ocean@propertyflow.com**, clicking through all five options returned:
+
+| Selected | Owner in DB | API response (as Client B) | tenant-a's real total |
+|---|---|---|---|
+| prop-001 | a *and* b | `1000.0` / 3 | `2250.000` / 4 (b has **0** reservations) |
+| prop-002 | tenant-a only | `4975.5` / 4 | `4975.500` / 4 ← exact match |
+| prop-003 | tenant-a only | `6100.5` / 2 | `6100.500` / 2 ← exact match |
+| prop-004 | tenant-b | `1776.5` / 4 | — |
+| prop-005 | tenant-b | `3256.0` / 3 | — |
+
+For `prop-002` and `prop-003` the figures served to Ocean are Sunset's **real revenue to the
+cent** — the mock table (§4) was seeded from tenant-a's data. All five returned `200 OK`.
+
+Redis after that session shows every property cached under a tenant-less key, one of them still
+carrying the other tenant's id in the payload that was served to Client B's browser:
+
+```
+$ docker compose exec redis redis-cli KEYS '*'
+revenue:prop-001  revenue:prop-002  revenue:prop-003  revenue:prop-004  revenue:prop-005
+
+$ redis-cli GET revenue:prop-001
+{"property_id": "prop-001", "tenant_id": "tenant-a", "total": "1000.00", ...}   # served to tenant-b
+$ redis-cli GET revenue:prop-003
+{"property_id": "prop-003", "tenant_id": "tenant-b", "total": "6100.50", ...}   # tenant-a's money, labelled b
+```
+
+**Impact:** the second half of Client B's privacy report. §1 leaks another tenant's numbers by
+cache timing; this leaks them deterministically, on a plain dropdown click, for properties the
+client does not own. Fixing §1 and §4 removes the wrong *values*, but the missing ownership check
+stays: a tenant can still enumerate foreign property IDs and get a `200`.
+
+**Fix:** two layers, both needed.
+1. Backend: resolve the property against `(id, tenant_id)` before computing anything and return
+   `404` when it does not belong to the caller — an unowned ID must never return `200`.
+2. Frontend: delete `PROPERTIES` and load the list from a tenant-scoped endpoint (none exists
+   today; `GET /api/v1/properties` filtered by `tenant_id` is the missing piece), so each client
+   sees their own properties under their own names.
+
+---
+
+## 11. Profile page cannot load — API base URL is empty in the Docker build **[verified in runtime]**
+
+**Files:** `frontend/src/lib/apiBase.ts:3-5`, `frontend/.dockerignore:19`, `frontend/nginx.conf:6`
+
+Opening **Profile** as either client renders *"Failed to Load Profile"*, with this in the console:
+
+```
+[ERROR] Error loading profile: SyntaxError: Unexpected token '<', "<!DOCTYPE "... is not valid JSON
+```
+
+The request goes to the **frontend** origin, not the API:
+
+```
+[GET] http://localhost:3000/api/v1/profile => [200] OK      (content-type: text/html)
+```
+
+Chain:
+
+```js
+// frontend/src/lib/apiBase.ts
+export const getApiBase = (): string => import.meta.env.VITE_BACKEND_URL || '';
+```
+
+`VITE_BACKEND_URL` is defined in `frontend/.env`, but `.dockerignore` lists `.env`, so the file
+never reaches the build stage (`frontend/Dockerfile:6-7`, `COPY . .` → `npm run build`) and Vite
+inlines `undefined`. `getApiBase()` therefore returns `''` and every caller issues a relative URL.
+`docker-compose.yml:26` passes `VITE_API_URL` as a *runtime* environment variable to the nginx
+container, which cannot affect an already-built static bundle — and nothing reads
+`VITE_BACKEND_URL` there at all.
+
+The dashboard escapes this only because `secureApi.ts:33` carries a hardcoded fallback
+(`return configuredUrl || 'http://localhost:8000'`); `apiBase.ts` has none.
+
+nginx then turns the mistake into a silent one — `try_files $uri $uri/ /index.html`
+(`frontend/nginx.conf:6`) answers the unmatched `/api/v1/profile` with `index.html` and a `200`,
+so `response.ok` is true and the failure only surfaces at `JSON.parse`.
+
+The endpoint itself is healthy:
+
+```
+$ curl -s localhost:8000/api/v1/profile -H "Authorization: Bearer $T"
+{"profile":{"display_name":"ocean", ..., "user_id":"user-ocean"}, "preferences":{...}}   # 200
+```
+
+**Impact:** the whole profile screen is dead in the Docker environment, and so is every other
+`getApiBase()` caller — `services/profileService.ts`, `hooks/useCityAccessFast.ts`,
+`contexts/CityAccessContext.tsx`, `utils/getBackendUrl.ts` — each failing as an unparseable HTML
+body rather than a network error.
+
+**Fix:** give `getApiBase()` the same fallback the rest of the app uses
+(`import.meta.env.VITE_BACKEND_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000'`),
+and make the build actually receive the value — a `build.args` entry in `docker-compose.yml` plus
+`ARG`/`ENV VITE_BACKEND_URL` in the Dockerfile, since runtime env cannot reach a static bundle.
+Better still, have nginx proxy `/api/` to the backend so relative URLs are correct by
+construction; at minimum, exclude `/api/` from the SPA fallback so a missing route 404s instead of
+returning HTML with a `200`.
+
+---
+
 ## Minor issues
 
 | Location | Issue |
@@ -372,6 +494,10 @@ error signal, not a warning to be forced past.
 | `frontend/src/components/RevenueSummary.tsx:81` | `toLocaleString(undefined, ...)` formats with the *browser's* locale while the currency label is hardcoded `USD`, so a European visitor sees `USD 1000,00` — a comma decimal separator on a dollar amount. Format with an explicit locale, or use `Intl.NumberFormat(locale, { style: 'currency', currency: data.currency })`. |
 | `frontend/src/utils/localStorage*` | `[LocalStorageManager] DEPRECATED: getStorageInfo()` warns twice per load from the app's own code. Migrate the call sites to `getDiagnostics()`. |
 | `backend/app/core/supabase_connection_pool.py` | Fails at every startup with `supabase_url is required`. Unused since the migration off Supabase — remove it. |
+| `frontend/nginx.conf:6` | The SPA fallback answers unmatched `/api/*` paths with `index.html` and a `200`. Any front-end request to a wrong API URL looks successful and fails later as a JSON parse error (§11). Exclude `/api/` from the fallback, or proxy it to the backend. |
+| `docker-compose.yml:26` | `VITE_API_URL` is passed as a runtime environment variable to an nginx container serving a pre-built bundle, where it has no effect. Vite values must be supplied as build args (§11). |
+| `frontend/src/components/RevenueSummary.tsx:16,20` | `debugTenant` / `activeTenant = debugTenant \|\| 'candidate'` — a client-supplied tenant override left in production code, sent as `X-Simulated-Tenant`. Harmless only because no backend reads the header. Remove both. |
+| `frontend/src/components/LoginPage.tsx` | Email and password inputs have no `autocomplete` attributes; Chrome logs `Input elements should have autocomplete attributes (suggested: "current-password")` on every login. |
 
 ---
 
@@ -403,6 +529,34 @@ before the clients called.
 
 ---
 
+### Second pass — Client B (ocean@propertyflow.com)
+
+A second browser session, signed in as **Client B** with `localStorage` cleared first, clicking
+through all five properties in the selector and opening the profile page:
+
+| Signal | Observation | Finding |
+|---|---|---|
+| Console error | `Login error: TypeError: ... (reading 'session')` | §7 — identical to Client A |
+| Console error | `[SessionRecovery] Recovery error: TypeError: ... (reading 'split')` | §8 — identical |
+| Console error | `Error loading profile: SyntaxError: Unexpected token '<'` | §11 — **new** |
+| Console warning ×5 | `[API SECURITY] No valid tenant ID - bypassing cache for ...` | §7 |
+| Console warning | `[AppLoadingGate] Loading timeout after 5s, forcing display` | §9 |
+| Console log | `[SessionRecovery] Recovery timeout after 10s` | §8 |
+| Console warning ×2 | `[LocalStorageManager] DEPRECATED: getStorageInfo()` | Minor |
+| Rendered value | `USD 1000,00` / 3 bookings for a property Client B has **no** reservations on | §1, §4, §10 |
+| Property selector | Lists tenant-a's property names, including two properties tenant-b does not own | §10 — **new** |
+| API, 5 selections | All `200 OK`; `prop-002`/`prop-003` returned tenant-a's revenue to the cent | §10 — **new** |
+| Network | `GET localhost:3000/api/v1/profile → 200 text/html` (SPA fallback, not the API) | §11 — **new** |
+| `redis-cli KEYS '*'` | Five keys, none namespaced; `revenue:prop-001` holds `"tenant_id": "tenant-a"` | §1 |
+| Backend log | `tenant=tenant-b` resolved correctly on every request — the leak is below auth | §1, §4, §10 |
+
+Client B's session reproduces every Client A defect unchanged (they are tenant-independent) and
+adds two: the tenant-agnostic property selector with no server-side ownership check (§10), and the
+broken profile page (§11). Both were invisible from Client A's account — §10 because Sunset
+happens to own the properties it is offered, §11 because nobody had opened the profile page.
+
+---
+
 ## Suggested fix order
 
 1. **§5 database pool** — nothing else about the numbers can be validated while the API is serving
@@ -416,3 +570,8 @@ before the clients called.
 7. **§7 login contract** — fixes the spurious error banner, the empty tenant window, the disabled
    frontend cache and (via §9) the 5-second cold load in one change.
 8. **§8 session recovery** — delete the dead Supabase path.
+9. **§10 property ownership** — backend check first (`404` for an unowned `property_id`), then the
+   tenant-scoped property list that replaces the hardcoded selector. Worth pulling forward next to
+   §1 if privacy is the priority; it is the deterministic half of the leak.
+10. **§11 API base URL** — one-line fallback restores the profile page and every other
+    `getApiBase()` caller; harden the nginx fallback in the same pass.
