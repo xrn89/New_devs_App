@@ -27,7 +27,12 @@ const AppLoadingGate: React.FC<AppLoadingGateProps> = ({ children }) => {
   useEffect(() => {
     const timer = setTimeout(() => {
       if (isInitialLoad && !hasEssentialData) {
-        console.warn('[AppLoadingGate] Loading timeout after 5s, forcing display');
+        // A timeout here means essential data (permissions/modules) never
+        // arrived within the window - that is not a routine, expected
+        // condition to warn about and force past; it signals a real failure
+        // upstream (e.g. a broken auth/session flow, see §7) and should be
+        // logged as an error so it is not silently tolerated.
+        console.error('[AppLoadingGate] Loading timeout after 5s, forcing display');
         setLoadingTimeout(true);
         // Try to refresh data one more time
         refreshData(false).catch(err => {

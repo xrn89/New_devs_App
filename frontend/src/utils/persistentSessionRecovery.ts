@@ -17,6 +17,11 @@ import { Session, User } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
 import { SecureAPI } from '../lib/secureApi';
 
+// Storage key the local auth client actually writes to (localAuthClient.ts's
+// private `storageKey`). This app never writes a Supabase-style
+// `sb-<project>-auth-token` key, so recovery must not look for one.
+const AUTH_STORAGE_KEY = 'base360-auth-token';
+
 export interface RecoveryResult {
   success: boolean;
   session: Session | null;
@@ -190,68 +195,41 @@ export class PersistentSessionRecovery {
       return this.createResult(false, null, 'current', 'No current session found');
     }
 
-    // Validate session hasn't expired
+    // localAuthClient sessions carry no refresh token or expiry - the client
+    // itself re-validates on every getSession() call, so there is nothing to
+    // refresh here.
     if (session.expires_at && session.expires_at * 1000 <= Date.now()) {
-      console.log('[SessionRecovery] Current session expired, attempting refresh...');
-      
-      const { data: { session: refreshedSession }, error: refreshError } = await supabase.auth.refreshSession();
-      
-      if (refreshError || !refreshedSession) {
-        return this.createResult(false, null, 'current', 'Session expired and refresh failed');
-      }
-      
-      return this.createResult(true, refreshedSession, 'current');
+      return this.createResult(false, null, 'current', 'Session expired and this client supports no refresh');
     }
 
     return this.createResult(true, session, 'current');
   }
 
   /**
-   * Layer 2: Recover from localStorage with optional server validation
+   * Layer 2: Recover from the local auth client's own storage key, with
+   * optional server validation. This app never writes a Supabase-style
+   * `sb-<project>-auth-token` key - VITE_SUPABASE_URL is not defined - so
+   * that key must never be read here.
    */
   private async recoverFromLocalStorage(requireServerValidation: boolean = true): Promise<RecoveryResult> {
     console.log('[SessionRecovery] Attempting recovery from localStorage...');
-    
+
     try {
-      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-      const storageKey = `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`;
-      const storedData = localStorage.getItem(storageKey);
-      
+      const storedData = localStorage.getItem(AUTH_STORAGE_KEY);
+
       if (!storedData) {
         return this.createResult(false, null, 'localStorage', 'No stored session data');
       }
 
-      const parsed = JSON.parse(storedData);
-      if (!parsed?.currentSession?.access_token) {
+      const storedSession = JSON.parse(storedData);
+      if (!storedSession?.access_token) {
         return this.createResult(false, null, 'localStorage', 'Invalid stored session data');
       }
 
-      const storedSession = parsed.currentSession;
-
-      // Check if stored session is expired
+      // localAuthClient sessions carry no refresh token or expiry, so an
+      // expired stored session cannot be refreshed here.
       if (storedSession.expires_at && storedSession.expires_at * 1000 <= Date.now()) {
-        console.log('[SessionRecovery] Stored session expired, attempting refresh...');
-        
-        if (!storedSession.refresh_token) {
-          return this.createResult(false, null, 'localStorage', 'Stored session expired and no refresh token');
-        }
-
-        const { data: { session: refreshedSession }, error: refreshError } = 
-          await supabase.auth.refreshSession({ refresh_token: storedSession.refresh_token });
-        
-        if (refreshError || !refreshedSession) {
-          return this.createResult(false, null, 'localStorage', 'Stored session expired and refresh failed');
-        }
-        
-        // Validate with server if required
-        if (requireServerValidation && navigator.onLine) {
-          const isValid = await this.validateSessionWithServer(refreshedSession);
-          if (!isValid) {
-            return this.createResult(false, null, 'localStorage', 'Server validation failed for refreshed session');
-          }
-        }
-        
-        return this.createResult(true, refreshedSession, 'localStorage');
+        return this.createResult(false, null, 'localStorage', 'Stored session expired and this client supports no refresh');
       }
 
       // Use stored session directly
