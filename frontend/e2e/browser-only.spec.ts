@@ -20,6 +20,7 @@ import {
   OWNED_NAMES,
   expect,
   login,
+  propertyOptions,
   renderedRevenue,
   test,
 } from './fixtures';
@@ -114,7 +115,7 @@ test.describe('rendered figures and selector (§2, §4, §10)', () => {
   test('Client A sees only their own properties, with real revenue', async ({ page }) => {
     await login(page, CLIENT_A);
 
-    const options = await page.locator('select option').allInnerTexts();
+    const options = await propertyOptions(page, OWNED_NAMES.a.length);
     expect(options.sort()).toEqual([...OWNED_NAMES.a].sort());
 
     // 2250.000 is the true seed total including the timezone-seam booking.
@@ -129,7 +130,7 @@ test.describe('rendered figures and selector (§2, §4, §10)', () => {
     // every tenant, including two properties tenant-b does not own.
     await login(page, CLIENT_B);
 
-    const options = await page.locator('select option').allInnerTexts();
+    const options = await propertyOptions(page, OWNED_NAMES.b.length);
     expect(options.sort()).toEqual([...OWNED_NAMES.b].sort());
     expect(options).not.toContain('Beach House Alpha'); // tenant-a's name for the shared prop-001
     expect(options).not.toContain('City Apartment Downtown');

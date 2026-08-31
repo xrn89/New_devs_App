@@ -47,6 +47,15 @@ export async function login(page: Page, creds: { email: string; password: string
  * still in its loading skeleton returns '', which would make an assertion fail
  * for a reason that has nothing to do with the value being asserted.
  */
+export async function propertyOptions(page: Page, expectedCount: number): Promise<string[]> {
+  // `allInnerTexts()` takes a snapshot and does NOT auto-wait, so calling it
+  // before GET /api/v1/properties resolves returns an empty array and fails the
+  // assertion for the wrong reason. Waiting on the count first is what makes
+  // these tests deterministic; without it they flake roughly one run in three.
+  await expect(page.locator('select option')).toHaveCount(expectedCount);
+  return page.locator('select option').allInnerTexts();
+}
+
 export async function renderedRevenue(page: Page): Promise<string> {
   await page.getByText(/TOTAL REVENUE/i).waitFor({ state: 'visible' });
   const body = await page.locator('body').innerText();
