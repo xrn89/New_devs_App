@@ -38,7 +38,10 @@ function renderGate() {
 describe('finding 09 - AppLoadingGate', () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    mocks.useAuth.mockReturnValue({ status: 'authenticated', isLoading: false });
+    // `status` does not exist on the real AuthContextType (see
+    // finding_09_gate_opens_without_timeout.test.tsx) - the gate now reads
+    // `isLoading`/`isAuthenticated` directly, so the mock must supply those instead.
+    mocks.useAuth.mockReturnValue({ isLoading: false, isAuthenticated: true });
   });
 
   afterEach(() => {

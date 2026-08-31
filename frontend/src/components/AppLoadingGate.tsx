@@ -14,14 +14,25 @@ interface AppLoadingGateProps {
 const AppLoadingGate: React.FC<AppLoadingGateProps> = ({ children }) => {
   const { isLoading: appLoading, modules, permissions, refreshData } = useAppContext();
   const auth = useAuth();
-  const authLoading = auth.status === 'initializing';
+  // `AuthContextType` (AuthContext.new.tsx) exposes `isLoading` / `isAuthenticated`,
+  // not a `status` field - it never had one, so `auth.status` was always `undefined`
+  // and `authLoading` was permanently `false`. `isLoading` is exactly "auth is still
+  // initializing" (true until the session check resolves, either way), which is the
+  // same signal AppContext.tsx derives locally into its own `status` proxy
+  // (`authContext.isLoading ? 'initializing' : ...`) - so reading it directly here
+  // keeps both places in agreement without adding anything to AuthContextType.
+  const authLoading = auth.isLoading;
   const [isInitialLoad, setIsInitialLoad] = useState(true);
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [loadingTimeout, setLoadingTimeout] = useState(false);
-  
+
   // Check if we have essential data loaded
-  // Even if modules are empty (new tenant), permissions should exist
-  const hasEssentialData = permissions.length > 0 || modules.size > 0;
+  // Even if modules are empty (new tenant), permissions should exist.
+  // An unauthenticated load (e.g. the login page) has no essential data to fetch
+  // by definition - once auth has resolved to "not authenticated" there is nothing
+  // to wait for, so treat that as essential data being satisfied too.
+  const hasEssentialData =
+    !auth.isAuthenticated || permissions.length > 0 || modules.size > 0;
   
   // Set a timeout to prevent infinite loading
   useEffect(() => {
