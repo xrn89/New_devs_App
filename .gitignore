@@ -1,2 +1,14 @@
 .idea/
 .playwright-mcp/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+
+# Node
+node_modules/
+frontend/dist/
+coverage/
