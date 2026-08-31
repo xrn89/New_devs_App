@@ -8,9 +8,9 @@ money as `Decimal` end to end and serialises it as a string.
 Most of these tests patch `calculate_total_revenue` (via monkeypatching the
 name imported into `app.services.cache`) so they pin dashboard.py's
 serialisation behaviour on its own, independent of L1's database pool / mock
-fallback fix. The one test that checks the *real* seed value end to end can
-only go green once L1 lands (§5 pool config, §4 mock removal) and is marked
-xfail until then.
+fallback fix. The one test that checks the *real* seed value end to end needed
+L1's §5 pool config and §4 mock removal to land first; both have, so it is a
+plain assertion now.
 """
 
 import json
@@ -86,12 +86,6 @@ async def test_finding_02_json_loads_never_yields_a_float_on_the_money_field(asg
     assert isinstance(body["total_revenue"], str)
 
 
-@pytest.mark.xfail(
-    reason="depends on L1 landing §5 (database pool config) and §4 (mock fallback removal) "
-    "so calculate_total_revenue actually reads the seeded database instead of returning "
-    "the hardcoded mock total for prop-001.",
-    strict=False,
-)
 async def test_finding_02_prop001_tenant_a_total_matches_seed_exactly(asgi_a, redis_client):
     from tests.conftest import SEED, TENANT_A
 
