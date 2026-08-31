@@ -9,8 +9,8 @@ __pycache__/
 .coverage
 
 # Node
-node_modules/
-frontend/dist/
+node_modules
+frontend/dist
 coverage/
 
 # Local-only working docs
