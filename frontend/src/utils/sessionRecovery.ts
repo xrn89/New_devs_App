@@ -52,22 +52,31 @@ export class SessionRecovery {
     
     // Start new recovery
     this.recoveryStartTime = Date.now();
-    
-    // Create a new recovery promise with timeout
+
+    // Create a new recovery promise with a timeout as a last-resort safety
+    // net (e.g. a hung network request), not as the normal outcome. The
+    // timer must be cancelled once real recovery finishes so it never fires
+    // - and never logs - after the fact.
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timeoutId = setTimeout(() => {
+        console.log('[SessionRecovery] Recovery timeout after 10s');
+        resolve(null);
+      }, 10000);
+    });
+
     this.recoveryPromise = Promise.race([
       this.performRecovery(),
-      new Promise<null>((resolve) => {
-        setTimeout(() => {
-          console.log('[SessionRecovery] Recovery timeout after 10s');
-          resolve(null);
-        }, 10000);
-      })
+      timeoutPromise
     ]);
-    
+
     try {
       const result = await this.recoveryPromise;
       return result;
     } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
       // Clear the promise after completion
       this.recoveryPromise = null;
       this.recoveryStartTime = null;
