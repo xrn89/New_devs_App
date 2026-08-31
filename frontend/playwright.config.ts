@@ -19,6 +19,7 @@ import { defineConfig, devices } from '@playwright/test';
  */
 export default defineConfig({
   testDir: './e2e',
+  globalSetup: './e2e/global-setup.ts',
   fullyParallel: false, // one shared backend, one shared Redis - keep it serial
   workers: 1,
   retries: 0, // a flaky result here is a finding, not something to paper over
