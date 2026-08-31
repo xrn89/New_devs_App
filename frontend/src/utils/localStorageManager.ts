@@ -10,9 +10,49 @@
 import { storageManager, STORAGE_KEYS } from './StorageManager';
 import { storageHealthChecker } from './StorageHealthChecker';
 import { storageRecoverySystem } from './StorageRecoverySystem';
+import { LOCAL_AUTH_STORAGE_KEY } from '../lib/localAuthClient';
 
 const STORAGE_VERSION_KEY = 'app_storage_version';
 const CURRENT_VERSION = '2.0.0'; // Keep at 2.0.0 to avoid forcing migration on existing users
+
+/**
+ * Keys this migration must never discard when "clearing everything except
+ * essentials". Named from the modules that actually own them (see §15 -
+ * this used to be a hardcoded `supabase`/`sb-` substring match, a leftover
+ * from the pre-localAuthClient era that named a key this app never writes,
+ * so nothing ever matched and the session token was destroyed on every
+ * first-time migration).
+ */
+function getEssentialKeys(): string[] {
+  return [LOCAL_AUTH_STORAGE_KEY];
+}
+
+/**
+ * StorageHealthChecker.checkForCorruption() treats any value that fails
+ * JSON.parse as corrupted and deletes it (see §15 root cause b). The version
+ * marker used to be written as a bare string ("2.0.0"), which is not valid
+ * JSON, so it was flagged as corrupted and removed ~5s into every page
+ * load. The next reload then saw no version key, treated itself as a
+ * first-time visit, and re-ran the essentials-only wipe above - destroying
+ * the session token. Storing/reading it as a JSON-encoded string keeps it
+ * both a valid JSON value (so it survives the corruption check) and outside
+ * the `{ data, timestamp }` shape the checker inspects further.
+ */
+function readStoredVersion(): string | null {
+  const raw = localStorage.getItem(STORAGE_VERSION_KEY);
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed === 'string' ? parsed : null;
+  } catch {
+    // Pre-fix value written as a bare string - still a valid version marker.
+    return raw;
+  }
+}
+
+function writeStoredVersion(version: string): void {
+  localStorage.setItem(STORAGE_VERSION_KEY, JSON.stringify(version));
+}
 
 interface StorageSchema {
   version: string;
@@ -41,15 +81,15 @@ class LocalStorageManager {
    */
   private initialize(): void {
     try {
-      const storedVersion = localStorage.getItem(STORAGE_VERSION_KEY);
-      
+      const storedVersion = readStoredVersion();
+
       if (!storedVersion || storedVersion !== CURRENT_VERSION) {
         console.log(`LocalStorage version mismatch. Current: ${CURRENT_VERSION}, Stored: ${storedVersion}`);
         this.migrateStorage(storedVersion);
       }
-      
+
       // Set current version
-      localStorage.setItem(STORAGE_VERSION_KEY, CURRENT_VERSION);
+      writeStoredVersion(CURRENT_VERSION);
     } catch (error) {
       console.error('Failed to initialize localStorage:', error);
       this.clearCorruptedStorage();
@@ -106,18 +146,19 @@ class LocalStorageManager {
         'selectedCity',
         'user_permissions',
         'tenant_id',
-        'organization_id'
+        'organization_id',
+        ...getEssentialKeys()
       ];
-      
+
       const preservedData: Record<string, string> = {};
-      
+
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key && (key.includes('supabase') || key.includes('sb-'))) {
+        if (key && getEssentialKeys().includes(key)) {
           const value = localStorage.getItem(key);
           if (value) {
             preservedData[key] = value;
-            console.log(`Preserving Supabase key: ${key}`);
+            console.log(`Preserving essential key: ${key}`);
           }
         }
       }
@@ -236,10 +277,11 @@ class LocalStorageManager {
    */
   private clearAllExceptEssentials(): void {
     const preservedData: Record<string, string> = {};
-    
+    const essentialKeys = getEssentialKeys();
+
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && (key.includes('supabase') || key.includes('sb-'))) {
+      if (key && essentialKeys.includes(key)) {
         const value = localStorage.getItem(key);
         if (value) {
           preservedData[key] = value;
@@ -272,7 +314,7 @@ class LocalStorageManager {
     console.warn('Clearing corrupted localStorage');
     try {
       localStorage.clear();
-      localStorage.setItem(STORAGE_VERSION_KEY, CURRENT_VERSION);
+      writeStoredVersion(CURRENT_VERSION);
     } catch (error) {
       console.error('Failed to clear corrupted storage:', error);
     }
@@ -355,7 +397,7 @@ class LocalStorageManager {
   forceReset(): void {
     console.warn('[LocalStorageManager] DEPRECATED: forceReset() - Use storageManager.clearAll() instead');
     storageManager.clearAll();
-    localStorage.setItem(STORAGE_VERSION_KEY, CURRENT_VERSION);
+    writeStoredVersion(CURRENT_VERSION);
     window.location.reload();
   }
 
@@ -373,7 +415,7 @@ class LocalStorageManager {
     const diagnostics = storageManager.getDiagnostics();
     
     return {
-      version: localStorage.getItem(STORAGE_VERSION_KEY) || 'unknown',
+      version: readStoredVersion() || 'unknown',
       itemCount: diagnostics.item_count,
       approximateSize: diagnostics.total_size,
       keys: [] // Not exposed by new system for security reasons
