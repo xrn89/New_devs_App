@@ -219,8 +219,23 @@ Database error for prop-001 (tenant: tenant-a): Database pool not available
 API has ever touched the database.
 
 **Fix:** build the engine from `settings.database_url`, swapping the driver to `asyncpg`
-(`postgresql+asyncpg://`) since the pool is async. One line. Verify by asserting that
-`prop-001` returns `2250.000` / 4 reservations afterwards.
+(`postgresql+asyncpg://`) since the pool is async. Verify by asserting that `prop-001` returns
+`2250.000` / 4 reservations afterwards.
+
+> **Not one line — three.** Correcting the settings reference only moves the failure. Two further
+> defects in the same file sit behind it, each of which alone keeps the pool dead:
+>
+> ```
+> ArgumentError: Pool class QueuePool cannot be used with asyncio engine
+> TypeError: 'coroutine' object does not support the asynchronous context manager protocol
+> ```
+>
+> `poolclass=QueuePool` (`database_pool.py:22`) is the sync pool; an async engine needs
+> `AsyncAdaptedQueuePool`. And `get_session()` (`database_pool.py:47`) is declared `async def` while
+> returning `self.session_factory()` unawaited, so it hands back a coroutine — which is not an async
+> context manager, breaking the `async with db_pool.get_session()` that both callers use. All three
+> had to be fixed before a single row reached the API, which is why the mock branch (§4) had never
+> been exercised against a working pool.
 
 *(Related but separate: `supabase_connection_pool` also fails at startup with `supabase_url is
 required`. It is not on the revenue path — the app no longer uses Supabase, see §8 — but it
