@@ -219,8 +219,23 @@ Database error for prop-001 (tenant: tenant-a): Database pool not available
 API has ever touched the database.
 
 **Fix:** build the engine from `settings.database_url`, swapping the driver to `asyncpg`
-(`postgresql+asyncpg://`) since the pool is async. One line. Verify by asserting that
-`prop-001` returns `2250.000` / 4 reservations afterwards.
+(`postgresql+asyncpg://`) since the pool is async. Verify by asserting that `prop-001` returns
+`2250.000` / 4 reservations afterwards.
+
+> **Not one line — three.** Correcting the settings reference only moves the failure. Two further
+> defects in the same file sit behind it, each of which alone keeps the pool dead:
+>
+> ```
+> ArgumentError: Pool class QueuePool cannot be used with asyncio engine
+> TypeError: 'coroutine' object does not support the asynchronous context manager protocol
+> ```
+>
+> `poolclass=QueuePool` (`database_pool.py:22`) is the sync pool; an async engine needs
+> `AsyncAdaptedQueuePool`. And `get_session()` (`database_pool.py:47`) is declared `async def` while
+> returning `self.session_factory()` unawaited, so it hands back a coroutine — which is not an async
+> context manager, breaking the `async with db_pool.get_session()` that both callers use. All three
+> had to be fixed before a single row reached the API, which is why the mock branch (§4) had never
+> been exercised against a working pool.
 
 *(Related but separate: `supabase_connection_pool` also fails at startup with `supabase_url is
 required`. It is not on the revenue path — the app no longer uses Supabase, see §8 — but it
@@ -583,6 +598,133 @@ meant to be long. The `clearStoredSession` throw disappears with §8.
 
 ---
 
+## 14. Type checking is switched off in practice — `tsc --noEmit` checks zero files **[verified in runtime]**
+
+**Files:** `frontend/tsconfig.json`, `frontend/tsconfig.app.json`
+
+`frontend/tsconfig.json` carries `"files": []` and nothing but project references:
+
+```json
+{ "files": [], "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.node.json" }] }
+```
+
+Without `--build`, `tsc` does not follow references. So the command everyone reaches for reports success by
+checking nothing at all:
+
+```
+$ npx tsc --noEmit                      # exit 0, no output
+$ npx tsc --noEmit --listFiles | wc -l
+0                                       # files type-checked
+```
+
+Pointed at the config that actually includes `src`, the same tree reports **251 errors**:
+
+```
+$ npx tsc --noEmit -p tsconfig.app.json | grep -c "error TS"
+251
+```
+
+| Code | Count | Meaning |
+|---|---|---|
+| TS2339 | 88 | property does not exist on type |
+| TS6133 | 61 | declared but never read |
+| TS2345 | 25 | argument type not assignable |
+| TS7006 | 19 | implicit `any` parameter |
+| TS2322 | 16 | type not assignable |
+| TS2307 | 15 | cannot find module |
+
+`strict: true` is set in `tsconfig.app.json`, so this is not a lax configuration — the compiler is
+willing and able. It is simply never pointed at the source.
+
+**This is how §9 shipped.** The second error in the list is the §9 root cause, caught precisely:
+
+```
+src/components/AppLoadingGate.tsx(17,28): error TS2339: Property 'status' does not exist on type 'AuthContextType'.
+```
+
+The compiler had the answer the whole time. And 88 TS2339s means the same class of defect — reading a
+property that does not exist, silently yielding `undefined` — is present across the codebase, not just at
+that one line.
+
+**Impact:** the project's own type checker is a no-op, and a `tsc --noEmit` in CI or a pre-commit hook
+would pass while every one of these errors stands.
+
+**Fix:** invoke it as `tsc --build` (which honours references) or `tsc --noEmit -p tsconfig.app.json`, and
+fail CI on it. The 251 existing errors need a baseline first — fix them in their own change, or record the
+current count and ratchet it down — since turning the check on cold would block every commit. Do not
+"fix" this by loosening `strict`; the setting is correct and is what makes the check worth having.
+
+---
+
+## 15. The session token is wiped on reload — storage migration preserves Supabase keys **[verified in runtime]**
+
+**Files:** `frontend/src/utils/localStorageManager.ts:237-265`, `:42-56`, `:62-70`
+
+Log in, reload the page, and the session token is gone from `localStorage`:
+
+```
+after login  : base360-auth-token, auth_cache_permissions_user-sunset_tenant-a, storage_health, user-sunset::session_metadata
+after reload : (base360-auth-token absent)
+```
+
+The rendered page can still survive that load on an in-memory session, so it looks fine — but the
+*next* reload has nothing to restore and `ProtectedRoute` redirects to `/login`. This is the
+intermittent "logged out on refresh" behaviour.
+
+Two defects compound, 28 ms into the page load:
+
+```
+[LOG] LocalStorage version mismatch. Current: 2.0.0, Stored: null
+[LOG] Migrating localStorage from version null to 2.0.0
+[LOG] Cleared localStorage except essential keys {preservedKeys: Array(0)}
+```
+
+**(a) The preserve list is Supabase-era.** `clearAllExceptEssentials()` calls `localStorage.clear()`
+and restores only keys it considers essential:
+
+```js
+if (key && (key.includes('supabase') || key.includes('sb-'))) { ... }
+```
+
+This application does not write any key containing `supabase` or `sb-`. Its session lives under
+**`base360-auth-token`** (`localAuthClient`'s storage key). So the "preserve essentials" step
+preserves nothing — `preservedKeys: Array(0)` — and the wipe takes the session with it. Same
+migration residue as §8, in a different file: code still guarding names from a dependency the app
+no longer uses.
+
+**(b) When the migration re-runs.** An earlier draft of this finding claimed the login path clears
+`app_storage_version`. **That was wrong** — a clean-browser probe shows the version key present both
+before and after sign-in, and a token surviving an ordinary reload:
+
+```
+AT_LOGIN    : ["sidebarCollapsed","app_storage_version"]
+AFTER_LOGIN : ["base360-auth-token", ..., "app_storage_version", "user-sunset::session_metadata"]
+AFTER_RELOAD: ["base360-auth-token", ..., "app_storage_version", "user-sunset::session_metadata"]
+```
+
+The original observation came from a browser whose storage had been cleared mid-session, so the
+version key was absent through no fault of the login flow. The defect in (a) is nonetheless real and
+fires whenever the migration runs with a session present: a returning user whose stored version
+predates the current one, anyone whose storage was cleared between page loads, and every user the
+next time `CURRENT_VERSION` is bumped — which is precisely when a migration is *supposed* to run
+safely.
+
+**Impact:** a user whose storage triggers the migration is silently signed out. Not every refresh —
+see (b) — but every refresh that follows a version mismatch, and the blast radius is "all users" the
+day the version constant changes. A previous fix to `localAuthClient.getSession()`
+(which was separately destroying tokens when a validation request failed for any reason, not just a
+401/403) was necessary but not sufficient — this second, earlier wipe still runs.
+
+**Fix:** make the preserve list name the keys this application actually writes — at minimum
+`localAuthClient`'s storage key — and drive it from that client rather than a hardcoded string
+match, so the two cannot drift apart again. A migration whose "essential keys" list cannot see the
+session token is worse than no migration at all.
+
+Pinned by `frontend/e2e/browser-only.spec.ts`, which removes the version key with a session present
+and asserts the token survives the reload — red against the current code.
+
+---
+
 ## Minor issues
 
 | Location | Issue |
@@ -595,7 +737,7 @@ meant to be long. The `clearStoredSession` throw disappears with §8.
 | `frontend/src/components/RevenueSummary.tsx:84-89` | Hardcoded "12%" trend badge rendered as if it were real data. |
 | `frontend/src/components/RevenueSummary.tsx:81` | `toLocaleString(undefined, ...)` formats with the *browser's* locale while the currency label is hardcoded `USD`, so a European visitor sees `USD 1000,00` — a comma decimal separator on a dollar amount. Format with an explicit locale, or use `Intl.NumberFormat(locale, { style: 'currency', currency: data.currency })`. |
 | `frontend/src/utils/localStorage*` | `[LocalStorageManager] DEPRECATED: getStorageInfo()` warns twice per load from the app's own code. Migrate the call sites to `getDiagnostics()`. |
-| `backend/app/core/supabase_connection_pool.py` | Fails at every startup with `supabase_url is required`. Unused since the migration off Supabase — remove it. |
+| `backend/app/core/supabase_connection_pool.py` | Fails at every startup with `supabase_url is required`. Dead weight since the migration off Supabase, but **not a simple delete**: `supabase_pool` is referenced 6 times in `main.py` (lifespan startup and shutdown, plus three debug endpoints) and 8 times in `database.py`, which `core/auth.py` imports from — so it sits on the authentication path. Removing it is its own change with its own tests, not a line in a bugfix. |
 | `frontend/nginx.conf:6` | The SPA fallback answers unmatched `/api/*` paths with `index.html` and a `200`. Any front-end request to a wrong API URL looks successful and fails later as a JSON parse error (§11). Exclude `/api/` from the fallback, or proxy it to the backend. |
 | `docker-compose.yml:26` | `VITE_API_URL` is passed as a runtime environment variable to an nginx container serving a pre-built bundle, where it has no effect. Vite values must be supplied as build args (§11). |
 | `frontend/src/components/RevenueSummary.tsx:16,20` | `debugTenant` / `activeTenant = debugTenant \|\| 'candidate'` — a client-supplied tenant override left in production code, sent as `X-Simulated-Tenant`. Harmless only because no backend reads the header. Remove both. |

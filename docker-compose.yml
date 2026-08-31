@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   backend:
     build:
@@ -21,10 +19,13 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        # Vite inlines this at build time. A runtime `environment:` entry on
+        # this container cannot change an already-built static bundle, so it
+        # must be passed as a build arg instead (see frontend/Dockerfile).
+        VITE_BACKEND_URL: http://localhost:8000
     ports:
       - "3000:80" # Mapping internal 80 (nginx) to 3000
-    environment:
-      - VITE_API_URL=http://localhost:8000
     depends_on:
       - backend
 

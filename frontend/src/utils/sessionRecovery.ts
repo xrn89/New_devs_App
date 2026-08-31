@@ -7,6 +7,11 @@
 import { supabase } from '../lib/supabase';
 import { Session } from '@supabase/supabase-js';
 
+// Storage key the local auth client actually writes to (localAuthClient.ts's
+// private `storageKey`). This app never writes a Supabase-style
+// `sb-<project>-auth-token` key, so recovery must not look for one.
+const AUTH_STORAGE_KEY = 'base360-auth-token';
+
 export class SessionRecovery {
   private static instance: SessionRecovery;
   private recoveryPromise: Promise<Session | null> | null = null;
@@ -47,22 +52,31 @@ export class SessionRecovery {
     
     // Start new recovery
     this.recoveryStartTime = Date.now();
-    
-    // Create a new recovery promise with timeout
+
+    // Create a new recovery promise with a timeout as a last-resort safety
+    // net (e.g. a hung network request), not as the normal outcome. The
+    // timer must be cancelled once real recovery finishes so it never fires
+    // - and never logs - after the fact.
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timeoutId = setTimeout(() => {
+        console.log('[SessionRecovery] Recovery timeout after 10s');
+        resolve(null);
+      }, 10000);
+    });
+
     this.recoveryPromise = Promise.race([
       this.performRecovery(),
-      new Promise<null>((resolve) => {
-        setTimeout(() => {
-          console.log('[SessionRecovery] Recovery timeout after 10s');
-          resolve(null);
-        }, 10000);
-      })
+      timeoutPromise
     ]);
-    
+
     try {
       const result = await this.recoveryPromise;
       return result;
     } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
       // Clear the promise after completion
       this.recoveryPromise = null;
       this.recoveryStartTime = null;
@@ -70,66 +84,45 @@ export class SessionRecovery {
   }
   
   private async performRecovery(): Promise<Session | null> {
-    
+
     try {
       console.log('[SessionRecovery] Attempting to recover session from storage...');
-      
-      // First, check if Supabase can get the session from storage
+
+      // Ask the auth client for its current, already-validated session.
+      // localAuthClient.getSession() loads from its own storage key on
+      // construction and verifies the token against /api/v1/auth/me.
       const { data: { session }, error } = await supabase.auth.getSession();
-      
+
       if (error) {
         console.error('[SessionRecovery] Error getting session:', error);
         return null;
       }
-      
+
       if (session) {
         console.log('[SessionRecovery] Session recovered successfully');
-        
-        // Verify the session is valid
-        const { data: { user }, error: userError } = await supabase.auth.getUser(session.access_token);
-        
-        if (userError || !user) {
-          console.log('[SessionRecovery] Session invalid, attempting refresh...');
-          
-          // Try to refresh the session
-          const { data: { session: refreshedSession }, error: refreshError } = 
-            await supabase.auth.refreshSession();
-          
-          if (!refreshError && refreshedSession) {
-            console.log('[SessionRecovery] Session refreshed successfully');
-            return refreshedSession;
-          } else {
-            console.error('[SessionRecovery] Failed to refresh session:', refreshError);
-            return null;
-          }
-        }
-        
         return session;
       }
-      
-      // If no session found, check localStorage directly as a fallback
+
+      // No in-memory session on the client. Fall back to reading the local
+      // client's own storage key directly - this app never writes a
+      // Supabase-style `sb-<project>-auth-token` key, so that is the only
+      // key worth checking.
       console.log('[SessionRecovery] No session from getSession, checking localStorage directly...');
-      
-      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-      const storageKey = `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`;
-      const storedData = localStorage.getItem(storageKey);
-      
+
+      const storedData = localStorage.getItem(AUTH_STORAGE_KEY);
+
       if (storedData) {
         try {
           const parsed = JSON.parse(storedData);
-          
-          if (parsed?.currentSession?.refresh_token) {
-            console.log('[SessionRecovery] Found refresh token in localStorage, attempting to restore...');
-            
-            const { data: { session: restoredSession }, error: restoreError } = 
-              await supabase.auth.setSession({
-                access_token: parsed.currentSession.access_token,
-                refresh_token: parsed.currentSession.refresh_token
-              });
-            
-            if (!restoreError && restoredSession) {
+
+          if (parsed?.access_token) {
+            console.log('[SessionRecovery] Found stored session, restoring via auth client...');
+
+            const { error: restoreError } = await supabase.auth.setSession(parsed);
+
+            if (!restoreError) {
               console.log('[SessionRecovery] Session restored from localStorage');
-              return restoredSession;
+              return parsed as Session;
             } else {
               console.error('[SessionRecovery] Failed to restore session:', restoreError);
             }
@@ -138,7 +131,7 @@ export class SessionRecovery {
           console.error('[SessionRecovery] Failed to parse stored session:', e);
         }
       }
-      
+
       console.log('[SessionRecovery] No recoverable session found');
       return null;
     } catch (error) {
@@ -170,9 +163,7 @@ export class SessionRecovery {
    */
   clearStoredSession(): void {
     try {
-      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-      const storageKey = `sb-${supabaseUrl.split('//')[1].split('.')[0]}-auth-token`;
-      localStorage.removeItem(storageKey);
+      localStorage.removeItem(AUTH_STORAGE_KEY);
       console.log('[SessionRecovery] Stored session cleared');
     } catch (error) {
       console.error('[SessionRecovery] Failed to clear stored session:', error);

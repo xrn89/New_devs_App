@@ -40,9 +40,23 @@ VENV=/home/wojciech-grzelak/dev/New_devs_App/.venv ./scripts/test.sh backend    
 ./scripts/test.sh frontend                                                      # vitest only
 ```
 
-Integration tests need the stack: `docker compose up -d` from the main checkout. It is shared —
-there is one stack, not one per worktree, so a lane that restarts it affects the others. Restart only
-when your own change requires a rebuild, and say so when you report.
+Integration tests need the stack: `docker compose up -d` from the main checkout. There is one stack,
+shared by all six worktrees.
+
+**The container will not run your code.** `docker-compose.yml` mounts `./backend` from the *main*
+checkout, so the running backend serves main's source no matter which worktree you are in. Backend
+lanes therefore test through the in-process ASGI fixtures — `asgi`, `asgi_a`, `asgi_b` — which build
+the FastAPI app from **your** worktree while using the stack's real Postgres (`localhost:5433`) and
+Redis (`localhost:6380`). Application code is yours; only the data stores are shared.
+
+Consequences worth holding on to:
+
+- `httpx` against `localhost:8000` tests main, not you. Use it only to confirm a *pre-fix* symptom.
+- Redis is shared. The `redis_client` fixture flushes before each test; any test that inspects keys
+  must depend on it, or another lane's run will make it flaky.
+- Postgres is shared and the tests are read-only. Keep it that way — no lane should write to it.
+- Do not `docker compose down` or rebuild. Nothing you do requires it, and it breaks the other five
+  lanes mid-run.
 
 ## Test naming
 

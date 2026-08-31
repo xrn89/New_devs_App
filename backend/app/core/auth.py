@@ -6,6 +6,7 @@ from datetime import datetime
 import logging
 import hashlib
 import asyncio
+import redis.asyncio as redis_async
 from ..database import supabase
 from ..models.auth import AuthenticatedUser, Permission
 from ..config import settings
@@ -19,6 +20,86 @@ security = HTTPBearer(auto_error=False)
 # Authentication cache to prevent multiple DB calls for same token
 auth_cache = {}
 CACHE_DURATION = 1800  # 30 minutes (increased from 5 minutes for better performance)
+
+# --- §13: server-side session revocation ------------------------------------
+#
+# Tokens are stateless JWTs, so "the caller's session is gone" is modelled as a
+# denylist: logout marks this specific token's hash as revoked, and every
+# subsequent authentication attempt checks the denylist *before* consulting
+# (or trusting) the in-process auth cache above. A denylist - rather than a
+# per-login allowlist - is what keeps this backward compatible with tokens
+# issued elsewhere (e.g. by another process's /auth/login) that were never
+# registered anywhere: they authenticate exactly as before, right up until
+# they are explicitly revoked.
+#
+# Entries are stored in Redis, namespaced under REVOKED_TOKEN_PREFIX, with a
+# TTL equal to the token's own remaining lifetime - a revoked token can never
+# outlive the thing it revokes, so the denylist is self-cleaning and never
+# grows without bound. An in-process set is kept alongside as a fallback for
+# when Redis is briefly unavailable; it is intentionally best-effort (it does
+# not survive a process restart) since Redis is the source of truth.
+REVOKED_TOKEN_PREFIX = "auth:revoked_token:"
+DEFAULT_REVOCATION_TTL = 24 * 3600  # used only if a token's exp cannot be read
+
+_revocation_redis: Optional[redis_async.Redis] = None
+_revoked_tokens_memory: set = set()
+
+
+def _get_revocation_redis() -> redis_async.Redis:
+    """Lazily build a direct Redis client for the revocation denylist.
+
+    Built directly from settings.redis_url (like app/services/cache.py does)
+    rather than through app/core/redis_client.py, which requires an explicit
+    initialize() call during app startup that in-process ASGI test clients do
+    not necessarily trigger.
+    """
+    global _revocation_redis
+    if _revocation_redis is None:
+        redis_url = getattr(settings, "redis_url", None) or "redis://localhost:6379/0"
+        _revocation_redis = redis_async.Redis.from_url(redis_url, decode_responses=True)
+    return _revocation_redis
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+async def revoke_token(token: str, exp_timestamp: Optional[float] = None) -> None:
+    """Revoke a single token (one caller's session), idempotently.
+
+    ``exp_timestamp`` is the token's own ``exp`` claim (epoch seconds), used to
+    bound the denylist entry's TTL to the token's remaining lifetime. Safe to
+    call more than once for the same token.
+    """
+    token_hash = _token_hash(token)
+    _revoked_tokens_memory.add(token_hash)
+
+    ttl = DEFAULT_REVOCATION_TTL
+    if exp_timestamp is not None:
+        remaining = int(exp_timestamp - datetime.utcnow().timestamp())
+        ttl = max(remaining, 1)
+
+    try:
+        client = _get_revocation_redis()
+        await client.setex(f"{REVOKED_TOKEN_PREFIX}{token_hash}", ttl, "1")
+    except Exception as e:
+        logger.warning(
+            f"AUTH: failed to persist token revocation to redis (token={token_hash}); "
+            f"relying on in-memory fallback for this process only: {e}"
+        )
+
+
+async def is_token_revoked(token_hash: str) -> bool:
+    """Check the denylist. Redis is authoritative; the in-memory set is a
+    same-process fallback so a brief Redis outage cannot un-revoke a token."""
+    if token_hash in _revoked_tokens_memory:
+        return True
+    try:
+        client = _get_revocation_redis()
+        return bool(await client.exists(f"{REVOKED_TOKEN_PREFIX}{token_hash}"))
+    except Exception as e:
+        logger.warning(f"AUTH: failed to query redis for token revocation status: {e}")
+        return False
 
 
 def clear_auth_cache():
@@ -79,6 +160,15 @@ async def authenticate_request(
     token = credentials.credentials
     # Create cache key from token hash (more secure than storing full token)
     token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
+
+    # Reject a revoked token before consulting (or trusting) the auth cache,
+    # so a logout cannot be bypassed by a cache entry that has not expired yet.
+    if await is_token_revoked(token_hash):
+        logger.info(f"AUTH: Rejecting revoked token (hash={token_hash})")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked",
+        )
 
     # Check cache first
     if token_hash in auth_cache:
