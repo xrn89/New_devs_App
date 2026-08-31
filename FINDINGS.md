@@ -598,6 +598,64 @@ meant to be long. The `clearStoredSession` throw disappears with §8.
 
 ---
 
+## 14. Type checking is switched off in practice — `tsc --noEmit` checks zero files **[verified in runtime]**
+
+**Files:** `frontend/tsconfig.json`, `frontend/tsconfig.app.json`
+
+`frontend/tsconfig.json` carries `"files": []` and nothing but project references:
+
+```json
+{ "files": [], "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.node.json" }] }
+```
+
+Without `--build`, `tsc` does not follow references. So the command everyone reaches for reports success by
+checking nothing at all:
+
+```
+$ npx tsc --noEmit                      # exit 0, no output
+$ npx tsc --noEmit --listFiles | wc -l
+0                                       # files type-checked
+```
+
+Pointed at the config that actually includes `src`, the same tree reports **251 errors**:
+
+```
+$ npx tsc --noEmit -p tsconfig.app.json | grep -c "error TS"
+251
+```
+
+| Code | Count | Meaning |
+|---|---|---|
+| TS2339 | 88 | property does not exist on type |
+| TS6133 | 61 | declared but never read |
+| TS2345 | 25 | argument type not assignable |
+| TS7006 | 19 | implicit `any` parameter |
+| TS2322 | 16 | type not assignable |
+| TS2307 | 15 | cannot find module |
+
+`strict: true` is set in `tsconfig.app.json`, so this is not a lax configuration — the compiler is
+willing and able. It is simply never pointed at the source.
+
+**This is how §9 shipped.** The second error in the list is the §9 root cause, caught precisely:
+
+```
+src/components/AppLoadingGate.tsx(17,28): error TS2339: Property 'status' does not exist on type 'AuthContextType'.
+```
+
+The compiler had the answer the whole time. And 88 TS2339s means the same class of defect — reading a
+property that does not exist, silently yielding `undefined` — is present across the codebase, not just at
+that one line.
+
+**Impact:** the project's own type checker is a no-op, and a `tsc --noEmit` in CI or a pre-commit hook
+would pass while every one of these errors stands.
+
+**Fix:** invoke it as `tsc --build` (which honours references) or `tsc --noEmit -p tsconfig.app.json`, and
+fail CI on it. The 251 existing errors need a baseline first — fix them in their own change, or record the
+current count and ratchet it down — since turning the check on cold would block every commit. Do not
+"fix" this by loosening `strict`; the setting is correct and is what makes the check worth having.
+
+---
+
 ## Minor issues
 
 | Location | Issue |
