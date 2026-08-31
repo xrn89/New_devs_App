@@ -11,7 +11,7 @@ import { AppProvider } from "./contexts/AppContext";
 import { ProtectedRoute } from "./components/ProtectedRoute.new";
 import PublicRoute from "./components/PublicRoute";
 import Sidebar from "./components/Sidebar";
-import { getStorageInfo } from "./utils/localStorageManager";
+import { storageManager } from "./utils/localStorageManager";
 import LocalStorageErrorBoundary from "./components/LocalStorageErrorBoundary";
 import CrashPrevention from "./components/CrashPrevention";
 import "./utils/crashMonitoring";
@@ -92,7 +92,7 @@ function AppWrapper() {
   useEffect(() => {
     try {
       checkAndClearInvalidTokens();
-      const storageInfo = getStorageInfo();
+      const storageInfo = storageManager.getDiagnostics();
       console.log("LocalStorage initialized:", storageInfo);
     } catch (error) {
       console.error("Failed to initialize localStorage:", error);
