@@ -692,21 +692,36 @@ preserves nothing — `preservedKeys: Array(0)` — and the wipe takes the sessi
 migration residue as §8, in a different file: code still guarding names from a dependency the app
 no longer uses.
 
-**(b) Something on the login path clears `app_storage_version`.** The version key is present before
-sign-in and absent after it, which is what makes the migration in (a) re-run on the very next load.
-`AuthContext.new.tsx:279` and `:314` both call `localStorage.clear()`, but those are logout paths;
-the login-path culprit was not isolated. Note that (a) fires on any first-ever visit regardless, so
-fixing (b) alone would not close this.
+**(b) When the migration re-runs.** An earlier draft of this finding claimed the login path clears
+`app_storage_version`. **That was wrong** — a clean-browser probe shows the version key present both
+before and after sign-in, and a token surviving an ordinary reload:
 
-**Impact:** sessions do not survive a refresh. A previous fix to `localAuthClient.getSession()`
+```
+AT_LOGIN    : ["sidebarCollapsed","app_storage_version"]
+AFTER_LOGIN : ["base360-auth-token", ..., "app_storage_version", "user-sunset::session_metadata"]
+AFTER_RELOAD: ["base360-auth-token", ..., "app_storage_version", "user-sunset::session_metadata"]
+```
+
+The original observation came from a browser whose storage had been cleared mid-session, so the
+version key was absent through no fault of the login flow. The defect in (a) is nonetheless real and
+fires whenever the migration runs with a session present: a returning user whose stored version
+predates the current one, anyone whose storage was cleared between page loads, and every user the
+next time `CURRENT_VERSION` is bumped — which is precisely when a migration is *supposed* to run
+safely.
+
+**Impact:** a user whose storage triggers the migration is silently signed out. Not every refresh —
+see (b) — but every refresh that follows a version mismatch, and the blast radius is "all users" the
+day the version constant changes. A previous fix to `localAuthClient.getSession()`
 (which was separately destroying tokens when a validation request failed for any reason, not just a
 401/403) was necessary but not sufficient — this second, earlier wipe still runs.
 
 **Fix:** make the preserve list name the keys this application actually writes — at minimum
 `localAuthClient`'s storage key — and drive it from that client rather than a hardcoded string
-match, so the two cannot drift apart again. Then find and fix whatever clears `app_storage_version`
-on login. A migration whose "essential keys" list cannot see the session token is worse than no
-migration at all.
+match, so the two cannot drift apart again. A migration whose "essential keys" list cannot see the
+session token is worse than no migration at all.
+
+Pinned by `frontend/e2e/browser-only.spec.ts`, which removes the version key with a session present
+and asserts the token survives the reload — red against the current code.
 
 ---
 
