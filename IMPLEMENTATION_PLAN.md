@@ -296,6 +296,17 @@ the same tab serves Client B zero cached entries from Client A.
 
 ---
 
+## Known ownership gap
+
+`backend/app/database.py` is owned by no lane. It carries 8 references to `supabase_pool`, and
+`backend/app/core/auth.py` imports `supabase` from it, so it sits on the authentication path.
+Together with the 6 references in `main.py` (L2's file), this makes removing
+`supabase_connection_pool.py` a cross-lane change that no single lane can make safely. It is
+therefore **deliberately out of scope** for all six lanes and stays as documented-but-unfixed in
+FINDINGS.md. It is not on the critical path and blocks nothing.
+
+---
+
 ## Merge and verification (sequential, after all lanes)
 
 1. `docker-compose up --build`
