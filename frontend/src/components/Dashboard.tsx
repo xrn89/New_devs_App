@@ -1,16 +1,46 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { RevenueSummary } from "./RevenueSummary";
+import { SecureAPI } from "../lib/secureApi";
 
-const PROPERTIES = [
-  { id: 'prop-001', name: 'Beach House Alpha' },
-  { id: 'prop-002', name: 'City Apartment Downtown' },
-  { id: 'prop-003', name: 'Country Villa Estate' },
-  { id: 'prop-004', name: 'Lakeside Cottage' },
-  { id: 'prop-005', name: 'Urban Loft Modern' }
-];
+interface Property {
+  id: string;
+  name: string;
+  timezone?: string;
+}
 
 const Dashboard: React.FC = () => {
-  const [selectedProperty, setSelectedProperty] = useState('prop-001');
+  const [properties, setProperties] = useState<Property[]>([]);
+  const [propertiesLoading, setPropertiesLoading] = useState(true);
+  const [propertiesError, setPropertiesError] = useState('');
+  const [selectedProperty, setSelectedProperty] = useState<string>('');
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const fetchProperties = async () => {
+      setPropertiesLoading(true);
+      setPropertiesError('');
+      try {
+        // Tenant-scoped: the backend derives the caller's tenant from the
+        // auth token and returns only the properties that tenant owns.
+        const fetched = await SecureAPI.getPropertiesList();
+        if (cancelled) return;
+        setProperties(fetched);
+        setSelectedProperty((current) => current || fetched[0]?.id || '');
+      } catch (err) {
+        if (cancelled) return;
+        setPropertiesError('Failed to load properties');
+        console.error(err);
+      } finally {
+        if (!cancelled) setPropertiesLoading(false);
+      }
+    };
+
+    fetchProperties();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   return (
     <div className="p-4 lg:p-6 min-h-full">
@@ -26,27 +56,33 @@ const Dashboard: React.FC = () => {
                   Monthly performance insights for your properties
                 </p>
               </div>
-              
+
               {/* Property Selector */}
               <div className="flex flex-col sm:items-end">
                 <label className="text-xs font-medium text-gray-700 mb-1">Select Property</label>
-                <select
-                  value={selectedProperty}
-                  onChange={(e) => setSelectedProperty(e.target.value)}
-                  className="block w-full sm:w-auto min-w-[200px] px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 text-sm"
-                >
-                  {PROPERTIES.map((property) => (
-                    <option key={property.id} value={property.id}>
-                      {property.name}
-                    </option>
-                  ))}
-                </select>
+                {propertiesLoading ? (
+                  <div className="text-sm text-gray-500" role="status">Loading properties...</div>
+                ) : propertiesError ? (
+                  <div className="text-sm text-red-500">{propertiesError}</div>
+                ) : (
+                  <select
+                    value={selectedProperty}
+                    onChange={(e) => setSelectedProperty(e.target.value)}
+                    className="block w-full sm:w-auto min-w-[200px] px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 text-sm"
+                  >
+                    {properties.map((property) => (
+                      <option key={property.id} value={property.id}>
+                        {property.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
             </div>
           </div>
 
           <div className="space-y-6">
-            <RevenueSummary propertyId={selectedProperty} />
+            {selectedProperty && <RevenueSummary propertyId={selectedProperty} />}
           </div>
         </div>
       </div>

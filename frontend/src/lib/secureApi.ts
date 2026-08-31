@@ -130,7 +130,7 @@ export class SecureAPIClient {
 
       token = session.access_token;
       // Update cached token for next request
-      this.cachedToken = token;
+      this.applyTokenChange(token);
     }
 
     return {
@@ -142,11 +142,18 @@ export class SecureAPIClient {
   }
 
   /**
-   * Allows the app (AuthProvider) to proactively provide an access token
-   * to avoid timing issues when the session is still initializing.
+   * Single choke point for every place the cached token is mutated
+   * (explicit sign-in/sign-out via setAccessToken, the lazy fetch in
+   * getAuthHeaders, and the 401 refresh path in executeRequest).
+   *
+   * A token change - including a change to null on sign-out - must always
+   * reset `cachedTenantId` and clear the request cache together. Otherwise a
+   * `cachedTenantId` computed for one tenant could survive a logout followed
+   * by a login as a different tenant in the same tab, and every subsequent
+   * cache key would be generated under the wrong tenant - reintroducing the
+   * cross-tenant cache leak this cache exists to prevent.
    */
-  public setAccessToken(token: string | null) {
-    // Clear cached tenant ID when token changes to prevent cross-tenant contamination
+  private applyTokenChange(token: string | null): void {
     if (this.cachedToken !== token) {
       const previousTenant = this.cachedTenantId;
       this.cachedTenantId = null;
@@ -165,6 +172,14 @@ export class SecureAPIClient {
   }
 
   /**
+   * Allows the app (AuthProvider) to proactively provide an access token
+   * to avoid timing issues when the session is still initializing.
+   */
+  public setAccessToken(token: string | null) {
+    this.applyTokenChange(token);
+  }
+
+  /**
    * Get tenant ID for cache isolation
    */
   private async getTenantId(): Promise<string | null> {
@@ -179,35 +194,30 @@ export class SecureAPIClient {
       if (token) {
         let extractedTenantId = null;
 
-        // Handle static local token.
-        if (token === "mock-token-123") {
-          extractedTenantId = "tenant-a";
-        }
         // Check if it's a valid JWT
-        else if (token.includes('.') && token.split('.').length === 3) {
+        if (token.includes('.') && token.split('.').length === 3) {
           const payload = JSON.parse(atob(token.split('.')[1]));
-          extractedTenantId = payload.user_metadata?.tenant_id || payload.tenant_id;
+          // The tenant claim lives in app_metadata; the other two are legacy
+          // fallbacks for tokens issued by older auth paths.
+          extractedTenantId = payload.app_metadata?.tenant_id || payload.user_metadata?.tenant_id || payload.tenant_id;
         }
 
         if (extractedTenantId) {
-          // Validate tenant ID format (should be UUID)
+          // Validate tenant ID format
           if (this.isValidTenantId(extractedTenantId)) {
             this.cachedTenantId = extractedTenantId;
             return this.cachedTenantId;
           } else {
             console.error('[SecureAPI] Invalid tenant ID format:', extractedTenantId);
             // Clear invalid session to force re-authentication
-            this.cachedToken = null;
-            this.cachedTenantId = null;
+            this.applyTokenChange(null);
           }
         }
       }
     } catch (error) {
       console.error('[SecureAPI] JWT parsing failed - clearing session:', error);
       // Clear potentially corrupted session data
-      this.cachedToken = null;
-      this.cachedTenantId = null;
-      this.clearCache();
+      this.applyTokenChange(null);
     }
 
     // Return null instead of dangerous 'default' fallback
@@ -223,8 +233,10 @@ export class SecureAPIClient {
       const token = this.cachedToken;
       if (token) {
         const payload = JSON.parse(atob(token.split('.')[1]));
-        // Use user sub (unique ID) + email as session key for isolation
-        const userSub = payload.sub;
+        // Use user id (unique ID) + email as session key for isolation.
+        // This token uses `id`, not the standard JWT `sub` claim; fall back
+        // to `sub` for tokens that do carry it.
+        const userSub = payload.id ?? payload.sub;
         const userEmail = payload.email;
 
         if (userSub && userEmail) {
@@ -243,9 +255,10 @@ export class SecureAPIClient {
    * Validate tenant ID format for security
    */
   private isValidTenantId(tenantId: string): boolean {
-    // Check for UUID format (basic validation)
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    return typeof tenantId === 'string' && tenantId.length > 0 && uuidRegex.test(tenantId);
+    // Tenant ids in this system are opaque slugs (e.g. "tenant-a"), not UUIDs.
+    // Accept any non-empty string; reject only what would make an unsafe cache
+    // key (whitespace-only values).
+    return typeof tenantId === 'string' && tenantId.trim().length > 0;
   }
 
   /**
@@ -678,14 +691,14 @@ export class SecureAPIClient {
             const { sessionValidator } = await import('../utils/sessionValidator');
 
             // Clear cached token
-            this.cachedToken = null;
+            this.applyTokenChange(null);
 
             // Try to validate/refresh the session
             const refreshedSession = await sessionValidator.validateSession();
 
             if (refreshedSession?.access_token) {
               console.log('[SecureAPI] Session refreshed, will retry with new token');
-              this.cachedToken = refreshedSession.access_token;
+              this.applyTokenChange(refreshedSession.access_token);
 
               // Only retry if we haven't exceeded max attempts
               if (attempt < MAX_RETRIES) {
@@ -1450,22 +1463,16 @@ export class SecureAPIClient {
 
   // ============= DASHBOARD API =============
   /**
-   * Get dashboard summary with optional simulation header
+   * Get dashboard summary for a property.
+   *
+   * Deliberately takes no cache-busting timestamp and no tenant-override
+   * header: tenancy is derived server-side from the caller's token, never
+   * from a client-supplied value, and a per-call timestamp query param would
+   * make every request cache key unique and defeat the tenant-scoped cache.
    */
-  async getDashboardSummary(propertyId: string, options?: { simulatedTenant?: string, timestamp?: number }) {
+  async getDashboardSummary(propertyId: string) {
     const queryParams = new URLSearchParams({ property_id: propertyId });
-    if (options?.timestamp) {
-      queryParams.append('_t', options.timestamp.toString());
-    }
-
-    const requestOptions: RequestInit = {};
-    if (options?.simulatedTenant) {
-      requestOptions.headers = {
-        'X-Simulated-Tenant': options.simulatedTenant
-      };
-    }
-
-    return this.request<any>(`/api/v1/dashboard/summary?${queryParams}`, requestOptions);
+    return this.request<any>(`/api/v1/dashboard/summary?${queryParams}`);
   }
 
   async uploadCompanyLogo(logo_url: string) {
@@ -1734,6 +1741,19 @@ export class SecureAPIClient {
     if (res && typeof res === 'object' && 'data' in res) return res as any;
     if (Array.isArray(res)) return { data: res, total: res.length };
     return { data: [], total: 0 };
+  }
+
+  /**
+   * Get the tenant-scoped property list used by the dashboard property
+   * selector: `GET /api/v1/properties` -> `{ properties: [{ id, name, timezone }] }`.
+   * Never a hardcoded list - what the caller's tenant owns, as returned by
+   * the backend for the authenticated tenant only.
+   */
+  async getPropertiesList(): Promise<Array<{ id: string; name: string; timezone?: string }>> {
+    const result = await this.request<{ properties?: Array<{ id: string; name: string; timezone?: string }> }>(
+      '/api/v1/properties'
+    );
+    return result?.properties ?? [];
   }
 
   async createLog(payload: any) {
